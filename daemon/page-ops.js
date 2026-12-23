@@ -76,7 +76,38 @@ function toCookieParam(c) {
 // 另外 storageVault 會被序列化進每一個 https 頁面的 preload 腳本，
 // 無界成長會同時吃掉記憶體、磁碟與每次頁面載入的注入成本。
 const MAX_STORAGE_ORIGINS = 64;
+// 單一網站（近似 eTLD+1）最多佔幾個 origin。沒有這個名額時，惡意網站只要讓分頁連續導航
+// 數十個萬用子網域（s0…s70.evil.example），每個 origin 都合法 syncStorage 一次，
+// 就能把總量上限灌滿、按 updatedAt 淘汰掉其他網站（例如網銀）保存的 storage。
+const MAX_STORAGE_ORIGINS_PER_SITE = 16;
 const MAX_STORAGE_ENTRIES_PER_ORIGIN = 500;
+
+// 多層公共後綴（com.tw、co.uk…）：最後兩段不是可註冊域。
+// 這是公開後綴清單（PSL）的保守近似：專案零依賴、不內嵌完整 PSL。
+// 限制：清單外的多層後綴（例如 github.io、*.ck 這類私有／萬用後綴）會被當成同一個網站，
+// 對 storage 名額而言，最壞情況是該後綴底下的網站彼此共用 16 個名額，仍不會擠掉其他網站。
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'com.tw', 'org.tw', 'net.tw', 'idv.tw', 'gov.tw', 'edu.tw',
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'co.jp', 'or.jp', 'ne.jp', 'ac.jp',
+  'co.kr', 'or.kr', 'ne.kr',
+  'com.br', 'com.mx', 'com.hk', 'com.sg', 'com.tr', 'com.cn', 'com.ar',
+  'co.nz', 'co.za', 'co.in', 'co.id',
+]);
+
+// 主機名稱 → 網站鍵（近似 eTLD+1）。IP 位址與單段主機名稱以整個主機為鍵。
+function siteOfHost(host) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (!h || h.includes(':') || /^\d+(\.\d+){3}$/.test(h) || h.startsWith('[')) return h;
+  const parts = h.split('.');
+  const labels = MULTI_PART_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.')) ? 3 : 2;
+  return parts.length >= labels ? parts.slice(-labels).join('.') : h;
+}
+
+function siteOfOrigin(origin) {
+  try { return siteOfHost(new URL(origin).hostname); } catch { return String(origin || ''); }
+}
 const MAX_STORAGE_KEY_LENGTH = 1024;
 const MAX_STORAGE_VALUE_LENGTH = 65536;
 
@@ -174,7 +205,7 @@ const CORIDE_BAR_SCRIPT = `(function(){
       host.id = '__tp_coride_host';
       host.setAttribute('aria-hidden', 'true');
       host.style.cssText = 'position:fixed !important;bottom:18px !important;right:18px !important;z-index:2147483647 !important;pointer-events:auto !important;display:block !important;';
-      const root = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
+      const root = host.attachShadow ? host.attachShadow({ mode: 'closed' }) : host;
       let mode = 'agent';
       let min = false;
       try {
@@ -229,7 +260,7 @@ const CORIDE_BAR_SCRIPT = `(function(){
           const btn = document.createElement('button');
           btn.className = 'act';
           btn.textContent = isHuman ? '🤖 完成並交還 Agent' : '🧑 我要接手操控';
-          // 頁面 JS 可經由 open shadow root 對按鈕呼叫 .click()；那種事件 isTrusted 為 false，一律忽略。
+          // shadow root 為 closed，頁面拿不到 host.shadowRoot；另外合成事件（.click()、dispatchEvent）isTrusted 為 false，一律忽略。
           btn.onclick = (ev) => {
             if (!ev || !ev.isTrusted) return;
             mode = (mode === 'agent') ? 'human' : 'agent';
@@ -523,12 +554,20 @@ export class BrowserHub {
         ls: mergeStoragePairs(prev?.ls, payload?.ls),
         ss: mergeStoragePairs(prev?.ss, payload?.ss),
       };
-      const origins = Object.keys(this.storageVault);
-      const excess = origins.length - MAX_STORAGE_ORIGINS;
+      // 淘汰順序：先限制同一網站的名額（只淘汰該網站自己的舊 origin）；
+      // 總量仍超過上限時，也先淘汰同網站的舊項目，只有同網站沒有其他項目可淘汰時，
+      // 才淘汰全域最舊的一筆。單一網站最多佔 MAX_STORAGE_ORIGINS_PER_SITE 個名額，
+      // 因此要擠掉其他網站，攻擊者必須真的控制大量不同的可註冊網域。
+      const byAge = (a, b) => String(this.storageVault[a]?.updatedAt || '').localeCompare(String(this.storageVault[b]?.updatedAt || ''));
+      const site = siteOfOrigin(origin);
+      const sameSite = Object.keys(this.storageVault)
+        .filter((o) => o !== origin && siteOfOrigin(o) === site)
+        .sort(byAge);
+      while (sameSite.length + 1 > MAX_STORAGE_ORIGINS_PER_SITE) delete this.storageVault[sameSite.shift()];
+      let excess = Object.keys(this.storageVault).length - MAX_STORAGE_ORIGINS;
+      while (excess > 0 && sameSite.length > 0) { delete this.storageVault[sameSite.shift()]; excess--; }
       if (excess > 0) {
-        const stale = origins
-          .filter((o) => o !== origin)
-          .sort((a, b) => String(this.storageVault[a]?.updatedAt || '').localeCompare(String(this.storageVault[b]?.updatedAt || '')));
+        const stale = Object.keys(this.storageVault).filter((o) => o !== origin).sort(byAge);
         for (const o of stale.slice(0, excess)) delete this.storageVault[o];
       }
       this._persistStorageVault();
@@ -589,22 +628,12 @@ export class BrowserHub {
     let host = '';
     try { host = new URL(curUrl).hostname.toLowerCase(); } catch {}
     const matchDomains = new Set();
-    // 最後兩段在多層公共後綴（com.tw、co.uk…）不是可註冊域。
+    // 最後兩段在多層公共後綴（com.tw、co.uk…）不是可註冊域（見 MULTI_PART_PUBLIC_SUFFIXES）。
     // 拿來當比對域時，換帳號會刪掉該後綴底下所有無關網站的 cookie 與 storage。
-    const multiPartPublicSuffixes = new Set([
-      'com.tw', 'org.tw', 'net.tw', 'idv.tw', 'gov.tw', 'edu.tw',
-      'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
-      'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
-      'co.jp', 'or.jp', 'ne.jp', 'ac.jp',
-      'co.kr', 'or.kr', 'ne.kr',
-      'com.br', 'com.mx', 'com.hk', 'com.sg', 'com.tr', 'com.cn', 'com.ar',
-      'co.nz', 'co.za', 'co.in', 'co.id',
-    ]);
     if (host) {
       matchDomains.add(host);
       const parts = host.split('.');
-      const last2 = parts.slice(-2).join('.');
-      const labels = multiPartPublicSuffixes.has(last2) ? 3 : 2;
+      const labels = MULTI_PART_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.')) ? 3 : 2;
       if (parts.length >= labels) matchDomains.add(parts.slice(-labels).join('.'));
     }
     // 只在主機「就是」這些身分供應商網域（或其子網域）時才連帶清除；

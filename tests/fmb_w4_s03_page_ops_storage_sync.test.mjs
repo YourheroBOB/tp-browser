@@ -127,13 +127,14 @@ test('origin 會正規化成 location.origin 的形式', () => {
   assert.deepEqual(flatten(hub.storageVault['https://mail.example.test'].ls), { a: '1' });
 });
 
+// 用 70 個不同網站：同一網站的子網域另有每站名額（見 sec_storage_vault_subdomain_flood.test.mjs）。
 test('origin 總數有上限，最舊的 origin 會被淘汰', () => {
   const hub = fakeHub();
   for (let i = 0; i < 70; i++) {
-    sync(hub, { origin: `https://s${i}.example.test`, ls: [['i', String(i)]] });
+    sync(hub, { origin: `https://s${i}.example${i}.test`, ls: [['i', String(i)]] });
   }
   const keys = Object.keys(hub.storageVault);
   assert.equal(keys.length, CAP_ORIGINS);
-  assert.ok(keys.includes('https://s69.example.test'));
-  assert.ok(!keys.includes('https://s0.example.test'));
+  assert.ok(keys.includes('https://s69.example69.test'));
+  assert.ok(!keys.includes('https://s0.example0.test'));
 });

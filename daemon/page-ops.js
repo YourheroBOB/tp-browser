@@ -76,7 +76,42 @@ function toCookieParam(c) {
 // 另外 storageVault 會被序列化進每一個 https 頁面的 preload 腳本，
 // 無界成長會同時吃掉記憶體、磁碟與每次頁面載入的注入成本。
 const MAX_STORAGE_ORIGINS = 64;
+// 單一網站（近似 eTLD+1）最多佔幾個 origin。沒有這個名額時，惡意網站只要讓分頁連續導航
+// 數十個萬用子網域（s0…s70.evil.example），每個 origin 都合法 syncStorage 一次，
+// 就能把總量上限灌滿、按 updatedAt 淘汰掉其他網站（例如網銀）保存的 storage。
+const MAX_STORAGE_ORIGINS_PER_SITE = 16;
 const MAX_STORAGE_ENTRIES_PER_ORIGIN = 500;
+
+// 多層公共後綴（com.tw、co.uk…）：最後兩段不是可註冊域。
+// 這是公開後綴清單（PSL）的保守近似：專案零依賴、不內嵌完整 PSL。
+// 限制：清單外的多層後綴（例如 github.io、*.ck 這類私有／萬用後綴）會被當成同一個網站，
+// 對 storage 名額而言，最壞情況是該後綴底下的網站彼此共用 16 個名額，仍不會擠掉其他網站。
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'com.tw', 'org.tw', 'net.tw', 'idv.tw', 'gov.tw', 'edu.tw',
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'co.jp', 'or.jp', 'ne.jp', 'ac.jp',
+  'co.kr', 'or.kr', 'ne.kr',
+  'com.br', 'com.mx', 'com.hk', 'com.sg', 'com.tr', 'com.cn', 'com.ar',
+  'co.nz', 'co.za', 'co.in', 'co.id',
+]);
+
+// 主機名稱 → 網站鍵（近似 eTLD+1）。IP 位址與單段主機名稱以整個主機為鍵。
+function siteOfHost(host) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (!h) return h;
+  // 攻擊者可輕易取得大量公網 IP（例如同一段 IPv6 /64），所以公網 IP 全部算同一站；內網與 Tailscale 位址另算一站，不被公網擠掉。
+  if (h.includes(':') || /^\d+(\.\d+){3}$/.test(h)) {
+    return /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[(::1\]|f[cd]|fe[89ab]))/.test(h) ? '(private-ip)' : '(public-ip)';
+  }
+  const parts = h.split('.');
+  const labels = MULTI_PART_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.')) ? 3 : 2;
+  return parts.length >= labels ? parts.slice(-labels).join('.') : h;
+}
+
+function siteOfOrigin(origin) {
+  try { return siteOfHost(new URL(origin).hostname); } catch { return String(origin || ''); }
+}
 const MAX_STORAGE_KEY_LENGTH = 1024;
 const MAX_STORAGE_VALUE_LENGTH = 65536;
 
@@ -112,6 +147,12 @@ function mergeStoragePairs(prev, incoming) {
 export class EgoError extends Error {
   constructor(name, message) { super(message); this.name = name; }
 }
+
+// co-ride 列與 __tpCoRideAction 綁定只存在於這個隔離世界（isolated world）。
+// 綁定若開在頁面主世界，任何網頁的 JS 都能自己呼叫它：觸發 resetSiteAuth、改寫 space 交接狀態、
+// 或以自報 origin 寫入其他網站的 storage vault。隔離世界與頁面共用 DOM／storage，但不共用 JS 全域，
+// 頁面拿不到這個函式；daemon 端也只接受來自本世界主框架 context 的呼叫。
+const CORIDE_WORLD = '__tp_coride_world';
 
 const BTN = { left: 'left', right: 'right', middle: 'middle' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -168,7 +209,7 @@ const CORIDE_BAR_SCRIPT = `(function(){
       host.id = '__tp_coride_host';
       host.setAttribute('aria-hidden', 'true');
       host.style.cssText = 'position:fixed !important;bottom:18px !important;right:18px !important;z-index:2147483647 !important;pointer-events:auto !important;display:block !important;';
-      const root = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
+      const root = host.attachShadow ? host.attachShadow({ mode: 'closed' }) : host;
       let mode = 'agent';
       let min = false;
       try {
@@ -223,7 +264,9 @@ const CORIDE_BAR_SCRIPT = `(function(){
           const btn = document.createElement('button');
           btn.className = 'act';
           btn.textContent = isHuman ? '🤖 完成並交還 Agent' : '🧑 我要接手操控';
-          btn.onclick = () => {
+          // shadow root 為 closed，頁面拿不到 host.shadowRoot；另外合成事件（.click()、dispatchEvent）isTrusted 為 false，一律忽略。
+          btn.onclick = (ev) => {
+            if (!ev || !ev.isTrusted) return;
             mode = (mode === 'agent') ? 'human' : 'agent';
             try { sessionStorage.setItem('__tp_coride_mode', mode); } catch {}
             try { if (typeof window.__tpCoRideAction === 'function') window.__tpCoRideAction(JSON.stringify({ mode })); } catch {}
@@ -235,7 +278,8 @@ const CORIDE_BAR_SCRIPT = `(function(){
           rstBtn.className = 'sub';
           rstBtn.title = '清除本站舊登入 Cookie 並強制跳出帳號選擇器（解決 Hotmail/Google 自動帶錯帳號被擋）';
           rstBtn.textContent = '🔄 換帳號';
-          rstBtn.onclick = () => {
+          rstBtn.onclick = (ev) => {
+            if (!ev || !ev.isTrusted) return;
             rstBtn.textContent = '清除中...';
             try { if (typeof window.__tpCoRideAction === 'function') window.__tpCoRideAction(JSON.stringify({ action: 'resetSiteAuth', url: location.href })); } catch {}
           };
@@ -514,12 +558,20 @@ export class BrowserHub {
         ls: mergeStoragePairs(prev?.ls, payload?.ls),
         ss: mergeStoragePairs(prev?.ss, payload?.ss),
       };
-      const origins = Object.keys(this.storageVault);
-      const excess = origins.length - MAX_STORAGE_ORIGINS;
+      // 淘汰順序：先限制同一網站的名額（只淘汰該網站自己的舊 origin）；
+      // 總量仍超過上限時，也先淘汰同網站的舊項目，只有同網站沒有其他項目可淘汰時，
+      // 才淘汰全域最舊的一筆。單一網站最多佔 MAX_STORAGE_ORIGINS_PER_SITE 個名額，
+      // 因此要擠掉其他網站，攻擊者必須真的控制大量不同的可註冊網域。
+      const byAge = (a, b) => String(this.storageVault[a]?.updatedAt || '').localeCompare(String(this.storageVault[b]?.updatedAt || ''));
+      const site = siteOfOrigin(origin);
+      const sameSite = Object.keys(this.storageVault)
+        .filter((o) => o !== origin && siteOfOrigin(o) === site)
+        .sort(byAge);
+      while (sameSite.length + 1 > MAX_STORAGE_ORIGINS_PER_SITE) delete this.storageVault[sameSite.shift()];
+      let excess = Object.keys(this.storageVault).length - MAX_STORAGE_ORIGINS;
+      while (excess > 0 && sameSite.length > 0) { delete this.storageVault[sameSite.shift()]; excess--; }
       if (excess > 0) {
-        const stale = origins
-          .filter((o) => o !== origin)
-          .sort((a, b) => String(this.storageVault[a]?.updatedAt || '').localeCompare(String(this.storageVault[b]?.updatedAt || '')));
+        const stale = Object.keys(this.storageVault).filter((o) => o !== origin).sort(byAge);
         for (const o of stale.slice(0, excess)) delete this.storageVault[o];
       }
       this._persistStorageVault();
@@ -546,8 +598,32 @@ export class BrowserHub {
     }
     if (isDomReady) {
       this._injectOriginStorageIfPresent(st);
-      this.cdp.send('Runtime.evaluate', { expression: CORIDE_BAR_SCRIPT }, { sessionId: st.sessionId }).catch(() => {});
+      this._evalInCoRideWorld(st, CORIDE_BAR_SCRIPT);
     }
+  }
+
+  // 在主框架的 co-ride 隔離世界執行；沒有現成的 context（例如 attach 時頁面早已載入）才建立一次。
+  _evalInCoRideWorld(st, expression) {
+    const frameId = st.mainFrameId || st.targetInfo?.targetId;
+    if (!frameId) return;
+    if (!st.corideCtx) st.corideCtx = new Map();
+    for (const [contextId, f] of st.corideCtx) {
+      if (f === frameId) {
+        this.cdp.send('Runtime.evaluate', { expression, contextId }, { sessionId: st.sessionId }).catch(() => {});
+        return;
+      }
+    }
+    if (st._corideWorldPending) return;
+    st._corideWorldPending = true;
+    this.cdp.send('Page.createIsolatedWorld', { frameId, worldName: CORIDE_WORLD }, { sessionId: st.sessionId })
+      .then((r) => {
+        const contextId = r?.executionContextId;
+        if (typeof contextId !== 'number') return;
+        st.corideCtx.set(contextId, frameId);
+        return this.cdp.send('Runtime.evaluate', { expression, contextId }, { sessionId: st.sessionId });
+      })
+      .catch(() => {})
+      .finally(() => { st._corideWorldPending = false; });
   }
 
   async resetSiteAuth(targetId) {
@@ -556,28 +632,21 @@ export class BrowserHub {
     let host = '';
     try { host = new URL(curUrl).hostname.toLowerCase(); } catch {}
     const matchDomains = new Set();
-    // 最後兩段在多層公共後綴（com.tw、co.uk…）不是可註冊域。
+    // 最後兩段在多層公共後綴（com.tw、co.uk…）不是可註冊域（見 MULTI_PART_PUBLIC_SUFFIXES）。
     // 拿來當比對域時，換帳號會刪掉該後綴底下所有無關網站的 cookie 與 storage。
-    const multiPartPublicSuffixes = new Set([
-      'com.tw', 'org.tw', 'net.tw', 'idv.tw', 'gov.tw', 'edu.tw',
-      'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
-      'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
-      'co.jp', 'or.jp', 'ne.jp', 'ac.jp',
-      'co.kr', 'or.kr', 'ne.kr',
-      'com.br', 'com.mx', 'com.hk', 'com.sg', 'com.tr', 'com.cn', 'com.ar',
-      'co.nz', 'co.za', 'co.in', 'co.id',
-    ]);
     if (host) {
       matchDomains.add(host);
       const parts = host.split('.');
-      const last2 = parts.slice(-2).join('.');
-      const labels = multiPartPublicSuffixes.has(last2) ? 3 : 2;
+      const labels = MULTI_PART_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.')) ? 3 : 2;
       if (parts.length >= labels) matchDomains.add(parts.slice(-labels).join('.'));
     }
-    if (/microsoft|live\.com|office|azure|hotmail/i.test(host)) {
+    // 只在主機「就是」這些身分供應商網域（或其子網域）時才連帶清除；
+    // 子字串比對會讓 office-deals.example、myazure.example 之類無關網站也清掉 Microsoft／Google 登入。
+    const under = (list) => list.some((d) => host === d || host.endsWith('.' + d));
+    if (under(['microsoftonline.com', 'live.com', 'microsoft.com', 'microsoft365.com', 'office.com', 'office365.com', 'azure.com', 'hotmail.com'])) {
       for (const d of ['microsoftonline.com', 'live.com', 'microsoft.com', 'office.com', 'azure.com']) matchDomains.add(d);
     }
-    if (/google|youtube|gmail/i.test(host)) {
+    if (under(['google.com', 'youtube.com', 'gmail.com']) || /(^|\.)google\.(?:[a-z]{2}|com?\.[a-z]{2})$/.test(host)) {
       for (const d of ['google.com', 'accounts.google.com', 'youtube.com']) matchDomains.add(d);
     }
     try {
@@ -712,6 +781,7 @@ export class BrowserHub {
         net: new Set(), netQuietAt: Date.now(), events: [], dialogs: [], choosers: [],
         title: targetInfo.title || '', url: curUrl, modBits: 0, interceptingChooser: false, uaCleaned: false,
         isPopup: false, attachedAt: Date.now(), domReady: isAlreadyLoaded,
+        corideCtx: new Map(), // co-ride 隔離世界 executionContextId -> frameId
       };
       this.sessions.set(targetInfo.targetId, st);
       const opts = { sessionId };
@@ -724,9 +794,9 @@ export class BrowserHub {
           }
         }).catch(() => {});
       }
-      await this.cdp.send('Runtime.addBinding', { name: '__tpCoRideAction' }, opts).catch(() => {});
+      await this.cdp.send('Runtime.addBinding', { name: '__tpCoRideAction', executionContextName: CORIDE_WORLD }, opts).catch(() => {});
       await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: this._buildStoragePreloadScript() }, opts).catch(() => {});
-      await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CORIDE_BAR_SCRIPT }, opts).catch(() => {});
+      await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CORIDE_BAR_SCRIPT, worldName: CORIDE_WORLD }, opts).catch(() => {});
       if (isAlreadyLoaded) {
         this._ensureCoRideBar(st, true);
       }
@@ -768,6 +838,16 @@ export class BrowserHub {
   }
 
   _sessionEvent(tid, st, method, params) {
+    // 記錄 co-ride 隔離世界的 context（之後仍照舊落入 default 收進 st.events）
+    if (method === 'Runtime.executionContextCreated') {
+      const ctx = params?.context;
+      if (ctx && ctx.name === CORIDE_WORLD && typeof ctx.id === 'number' && ctx.auxData?.frameId) {
+        if (!st.corideCtx) st.corideCtx = new Map();
+        st.corideCtx.set(ctx.id, ctx.auxData.frameId);
+      }
+    } else if (method === 'Runtime.executionContextDestroyed') {
+      st.corideCtx?.delete(params?.executionContextId);
+    }
     switch (method) {
       case 'Page.frameNavigated':
         st.frames.add(params.frame.id);
@@ -798,6 +878,7 @@ export class BrowserHub {
         return;
       case 'Runtime.executionContextsCleared':
         st.injected = false;
+        st.corideCtx?.clear();
         return;
       case 'Page.javascriptDialogOpening':
         st.dialogs.push({ type: params.type, message: params.message, url: params.url, defaultPrompt: params.defaultPrompt });
@@ -821,10 +902,19 @@ export class BrowserHub {
         return;
       case 'Runtime.bindingCalled':
         if (params.name === '__tpCoRideAction') {
+          // 只接受 co-ride 隔離世界、主框架的呼叫；其他 context（頁面主世界、iframe）一律丟棄。
+          const fromFrame = st.corideCtx?.get(params.executionContextId);
+          if (!fromFrame || fromFrame !== (st.mainFrameId || st.targetInfo?.targetId || tid)) return;
           try {
             const payload = JSON.parse(params.payload || '{}');
             if (payload?.action === 'syncStorage') {
-              this._handleStorageSync(payload);
+              // origin 以分頁實際所在網址為準，不採信 payload 自報值；不一致（例如導航競態）就丟棄。
+              let pageOrigin = null;
+              let claimed = null;
+              try { pageOrigin = new URL(String(st.url || '')).origin; } catch {}
+              try { claimed = new URL(String(payload.origin || '')).origin; } catch {}
+              if (!pageOrigin || claimed !== pageOrigin) return;
+              this._handleStorageSync({ ...payload, origin: pageOrigin });
             } else {
               this.onPush(tid, 'coride', payload);
             }

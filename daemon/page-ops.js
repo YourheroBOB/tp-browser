@@ -99,7 +99,11 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
 // 主機名稱 → 網站鍵（近似 eTLD+1）。IP 位址與單段主機名稱以整個主機為鍵。
 function siteOfHost(host) {
   const h = String(host || '').toLowerCase().replace(/\.$/, '');
-  if (!h || h.includes(':') || /^\d+(\.\d+){3}$/.test(h) || h.startsWith('[')) return h;
+  if (!h) return h;
+  // 攻擊者可輕易取得大量公網 IP（例如同一段 IPv6 /64），所以公網 IP 全部算同一站；內網與 Tailscale 位址另算一站，不被公網擠掉。
+  if (h.includes(':') || /^\d+(\.\d+){3}$/.test(h)) {
+    return /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[(::1\]|f[cd]|fe[89ab]))/.test(h) ? '(private-ip)' : '(public-ip)';
+  }
   const parts = h.split('.');
   const labels = MULTI_PART_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.')) ? 3 : 2;
   return parts.length >= labels ? parts.slice(-labels).join('.') : h;

@@ -88,3 +88,14 @@ test('正常功能：真的造訪超過 64 個不同網站時，總量上限仍�
   assert.equal(hub.storageVault['https://oldest.example'], undefined);
   assert.ok(hub.storageVault['https://site69.example69.test']);
 });
+
+for (const [name, url] of [['IPv4', (i) => `https://203.0.113.${i + 1}/p`], ['IPv6', (i) => `https://[2001:db8::${(i + 1).toString(16)}]/p`]]) {
+  test(`70 個公網 ${name} 位址灌滿後，real-bank 與內網服務的 storage 仍在`, async () => {
+    const { hub, visit } = await setup();
+    seed(hub, 'https://real-bank.example');
+    seed(hub, 'https://192.168.1.10');
+    for (let i = 0; i < 70; i++) visit(url(i), [['i', String(i)]]);
+    assert.ok(hub.storageVault['https://real-bank.example']);
+    assert.ok(hub.storageVault['https://192.168.1.10']);
+  });
+}
